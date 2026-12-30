@@ -208,8 +208,23 @@ async function main() {
     console.log(`[resolved] file=${job.fileId} (${job.header || ''}) -> ${job.hubcloud_url.slice(0, 90)}`);
   }
 
-  const hc = await R.resolveHubCloud(job.hubcloud_url);
-  if (!hc.servers.tboxPage) throw new Error('no TBOX server on resolver page');
+  // Try files in preference order: some hubcloud pages expose only FSL servers, others TBOX.
+  const candidates = (Array.isArray(job.candidates) && job.candidates.length)
+    ? job.candidates
+    : [{ id: job.fileId, header: job.header, hubcloud_url: job.hubcloud_url }];
+  let hc = null, chosen = null;
+  for (const cand of candidates) {
+    if (!cand || !cand.hubcloud_url) continue;
+    try {
+      const r = await R.resolveHubCloud(cand.hubcloud_url);
+      if (r.servers && r.servers.tboxPage) { hc = r; chosen = cand; break; }
+      console.log(`[resolve] no TBOX for file ${cand.id} (${cand.header || ''})`);
+    } catch (e) {
+      console.log(`[resolve] file ${cand.id} failed: ${e.message}`);
+    }
+  }
+  if (!hc) throw new Error('no TBOX server on any file');
+  console.log(`[resolve] using file ${chosen.id} (${chosen.header || ''})`);
   await progress({ state: 'converting', phase: 'preparing' }, { force: true });
   const desc = await S.openTbox(hc.servers.tboxPage, { timeoutMs: 180000 });
   if (!desc.ready) throw new Error(`tbox not ready (state=${desc.state})`);
