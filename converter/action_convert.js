@@ -439,8 +439,9 @@ async function main() {
   if (audioContig !== nextAudio) throw new Error(`audio incomplete: ${audioContig}/${nextAudio}`);
   if (videoUploaded !== nextVideo || videoUploaded !== chunkFiles) throw new Error(`video incomplete: uploaded=${videoUploaded} dispatch=${nextVideo} files=${chunkFiles}`);
 
-  const totalFrames = Math.round(duration * fps);
-  const totalChunks = Math.max(videoUploaded, Math.ceil(totalFrames / (fps * cs)));
+  // manifest must reference exactly the chunks that exist: totalChunks = uploaded chunk count
+  const totalChunks = Math.max(1, videoUploaded);
+  const totalFrames = Math.min(Math.max(1, Math.round(duration * fps)), totalChunks * fps * cs);
   console.log(`[done] video=${videoUploaded} audio=${audioContig} duration=${duration} totalFrames=${totalFrames} totalChunks=${totalChunks}`);
   await progress({
     state: 'ready', phase: 'ready', complete: true,
