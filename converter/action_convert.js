@@ -150,19 +150,69 @@ function pickBestCandidate(list, title, year) {
   for (const c of list) {
     const slugTitle = c.slug.replace(/-(movie|series)-\d+$/, '').replace(/-/g, ' ');
     const s = normText(slugTitle);
-    const ct = normText(c.title);
-    let score = 0;
-    if (s === nt || ct === nt) score += 100;
-    else if (s.includes(nt) || nt.includes(s) || ct.includes(nt) || nt.includes(ct)) score += 50;
+    const ct = normText(c.title).replace(/\s*\(\d{4}\)\s*$/, '').trim();
+    let titleScore = 0;
+    if (s === nt || ct === nt) titleScore = 100;
+    else if (s.startsWith(nt + ' ') || ct.startsWith(nt + ' ') || nt.startsWith(s + ' ') || nt.startsWith(ct + ' ')) titleScore = 70;
     else {
       const words = nt.split(' ').filter((w) => w.length > 2);
-      const hit = words.filter((w) => s.includes(w) || ct.includes(w)).length;
-      score += words.length ? (hit / words.length) * 40 : 0;
+      const candWords = new Set((s + ' ' + ct).split(' '));
+      const hit = words.filter((w) => candWords.has(w)).length;
+      titleScore = words.length ? (hit / words.length) * 60 : 0;
     }
-    if (year && (String(c.title).includes(String(year)) || c.slug.includes(String(year)))) score += 20;
+    const yearM = /\((\d{4})\)/.exec(String(c.title)) || /-(\d{4})-/.exec(String(c.slug));
+    const candYear = yearM ? Number(yearM[1]) : null;
+    let score = titleScore;
+    if (year && candYear) score += candYear === Number(year) ? 10 : -25;
+    else if (year && (String(c.title).includes(String(year)) || c.slug.includes(String(year)))) score += 10;
+    // a year match alone must never qualify a different movie (Reckoning vs Freefall: A Reckoning ...)
+    if (titleScore < 40) score = -1;
     if (score > bestScore) { bestScore = score; best = c; }
   }
-  return bestScore >= 30 ? best : null;
+  return bestScore >= 40 ? best : null;
+}
+
+// Probe all candidate files: pick a TBOX that is already ready (in worker preference order),
+// otherwise wait on the working one with the smallest ETA within a bounded budget.
+async function pickTboxCandidate(candidates) {
+  const list = candidates.filter((c) => c && c.hubcloud_url);
+  const probeOne = async (cand) => {
+    const hc = await R.resolveHubCloud(cand.hubcloud_url);
+    const tboxPage = hc.servers && hc.servers.tboxPage;
+    if (!tboxPage) return { cand, hc, tboxPage: null, state: 'none' };
+    let t;
+    try { t = await R.resolveTbox(tboxPage); } catch (e) { return { cand, hc, tboxPage, state: 'error', err: e.message }; }
+    const ready = t.state === 'ready' && !!t.streamUrl;
+    return { cand, hc, tboxPage, state: ready ? 'ready' : (t.state || 'unknown'), eta: Number(t.eta) || 0, t };
+  };
+  const probes = [];
+  for (let i = 0; i < list.length; i += 4) {
+    const wave = list.slice(i, i + 4);
+    const res = await Promise.all(wave.map(async (cand) => {
+      try { return await probeOne(cand); }
+      catch (e) { console.log(`[resolve] file ${cand.id} failed: ${e.message}`); return null; }
+    }));
+    for (const p of res) if (p) probes.push(p);
+  }
+  const ready = probes.find((p) => p.state === 'ready');
+  if (ready) return { hc: ready.hc, cand: ready.cand, tboxPage: ready.tboxPage };
+  const working = probes
+    .filter((p) => p.tboxPage && p.state !== 'none' && p.state !== 'error')
+    .sort((a, b) => (a.eta || 1e9) - (b.eta || 1e9));
+  const deadline = Date.now() + 220000;
+  for (const w of working) {
+    const remain = deadline - Date.now();
+    if (remain < 15000) break;
+    const waitMs = Math.min(remain, Math.max(45000, (w.eta || 60) * 1000 + 45000));
+    console.log(`[resolve] waiting on TBOX working file ${w.cand.id} eta=${w.eta}s (max ${Math.round(waitMs / 1000)}s)`);
+    try {
+      const t = await R.waitForTbox(w.tboxPage, { timeoutMs: waitMs, intervalMs: 4000 });
+      if (t.state === 'ready' && t.streamUrl) return { hc: w.hc, cand: w.cand, tboxPage: w.tboxPage };
+    } catch (e) { console.log(`[resolve] wait failed file ${w.cand.id}: ${e.message}`); }
+  }
+  const hadTbox = probes.some((p) => p.tboxPage);
+  const states = probes.filter((p) => p.tboxPage).map((p) => `${p.cand.id}:${p.state}${p.eta ? `(eta ${p.eta}s)` : ''}`).join(', ');
+  throw new Error(hadTbox ? `TBOX server not ready for any file [${states}]` : 'no TBOX server on any file');
 }
 
 // Cinemeta-sourced movies arrive without a 4khdhub page; resolve the page + file list here
@@ -215,25 +265,14 @@ async function main() {
     console.log(`[resolved] file=${job.fileId} (${job.header || ''}) -> ${job.hubcloud_url.slice(0, 90)}`);
   }
 
-  // Try files in preference order: some hubcloud pages expose only FSL servers, others TBOX.
+  // Probe all candidate files for TBOX readiness; pick a ready one, else wait on smallest ETA.
   const candidates = (Array.isArray(job.candidates) && job.candidates.length)
     ? job.candidates
     : [{ id: job.fileId, header: job.header, hubcloud_url: job.hubcloud_url }];
-  let hc = null, chosen = null;
-  for (const cand of candidates) {
-    if (!cand || !cand.hubcloud_url) continue;
-    try {
-      const r = await R.resolveHubCloud(cand.hubcloud_url);
-      if (r.servers && r.servers.tboxPage) { hc = r; chosen = cand; break; }
-      console.log(`[resolve] no TBOX for file ${cand.id} (${cand.header || ''})`);
-    } catch (e) {
-      console.log(`[resolve] file ${cand.id} failed: ${e.message}`);
-    }
-  }
-  if (!hc) throw new Error('no TBOX server on any file');
-  console.log(`[resolve] using file ${chosen.id} (${chosen.header || ''})`);
+  const picked = await pickTboxCandidate(candidates);
+  console.log(`[resolve] using file ${picked.cand.id} (${picked.cand.header || ''})`);
   await progress({ state: 'converting', phase: 'preparing' }, { force: true });
-  const desc = await S.openTbox(hc.servers.tboxPage, { timeoutMs: 180000 });
+  const desc = await S.openTbox(picked.tboxPage, { timeoutMs: 20000 });
   if (!desc.ready) throw new Error(`tbox not ready (state=${desc.state})`);
   await progress({ state: 'converting', phase: 'probing' }, { force: true });
 
