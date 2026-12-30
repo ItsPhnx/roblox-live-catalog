@@ -45,7 +45,10 @@ async function main() {
       { type: 'd1', name: 'DB', id: D1_ID },
       { type: 'plain_text', name: 'GITHUB_REPO', text: 'ItsPhnx/roblox-live-catalog' },
       { type: 'plain_text', name: 'GITHUB_REF', text: 'main' },
-      { type: 'plain_text', name: 'IDLE_TTL_SEC', text: '300' },
+      { type: 'plain_text', name: 'IDLE_TTL_SEC', text: '1800' },
+      { type: 'plain_text', name: 'MAX_CONCURRENT_CONVERSIONS', text: '3' },
+      { type: 'plain_text', name: 'MAX_CACHED_MOVIES', text: '3' },
+      { type: 'plain_text', name: 'MAX_QUEUE', text: '24' },
     ],
   };
   const form = new FormData();
@@ -53,6 +56,30 @@ async function main() {
   form.append('worker.js', new Blob([workerSource], { type: 'application/javascript+module' }), 'worker.js');
   const dep = await cf('PUT', `/accounts/${ACCOUNT}/workers/scripts/${SCRIPT}`, form, true);
   console.log('[deploy] script uploaded', dep && dep.id ? dep.id : '');
+
+  try {
+    await cf('POST', `/accounts/${ACCOUNT}/d1/database/${D1_ID}/query`, { sql: 'ALTER TABLE cache_state ADD COLUMN chunk_map TEXT' });
+    console.log('[deploy] migration: added cache_state.chunk_map');
+  } catch (e) {
+    console.log('[deploy] migration: cache_state.chunk_map present');
+  }
+  for (const sql of [
+    `CREATE TABLE IF NOT EXISTS convert_queue (
+       movie_id INTEGER PRIMARY KEY,
+       file_id INTEGER,
+       requested_at INTEGER NOT NULL,
+       state TEXT NOT NULL DEFAULT 'queued',
+       claimed_at INTEGER
+     )`,
+    'CREATE INDEX IF NOT EXISTS idx_convert_queue_state ON convert_queue(state, requested_at)',
+  ]) {
+    try {
+      await cf('POST', `/accounts/${ACCOUNT}/d1/database/${D1_ID}/query`, { sql });
+      console.log('[deploy] migration:', sql.split('\n')[0].slice(0, 70));
+    } catch (e) {
+      console.log('[deploy] migration failed:', e.message.slice(0, 120));
+    }
+  }
 
   for (const [name, text] of [['INTERNAL_KEY', internalKey], ['GITHUB_TOKEN', githubToken]]) {
     await cf('PUT', `/accounts/${ACCOUNT}/workers/scripts/${SCRIPT}/secrets`, { name, text, type: 'secret_text' });

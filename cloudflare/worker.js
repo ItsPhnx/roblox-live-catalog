@@ -157,6 +157,67 @@ function gh(env, path, init = {}) {
 
 const releaseTag = (movieId, kind) => `live-${movieId}-${kind}`;
 
+// Conversion queue / global limits. Three conversions can run in parallel; the rest wait in D1
+// (one row per movie, repeated requests coalesce) and start automatically as slots free up.
+const ACTIVE_STALE_MS = 20 * 60 * 1000; // no progress for 20 min => treat conversion as dead
+const QUEUE_RUNNING_STALE_MS = 90 * 60 * 1000;
+
+async function activeConversions(env, now) {
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM cache_state
+     WHERE (state = 'converting' AND updated_at > ?)
+        OR (state = 'dispatching' AND updated_at > ?)`
+  ).bind(now - ACTIVE_STALE_MS, now - ACTIVE_STALE_MS).first();
+  return Number(row && row.n || 0);
+}
+
+async function queuePosition(env, movieId) {
+  const q = await env.DB.prepare('SELECT * FROM convert_queue WHERE movie_id = ?').bind(movieId).first();
+  if (!q || q.state !== 'queued') return 0;
+  const ahead = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM convert_queue WHERE state = 'queued' AND (requested_at < ? OR (requested_at = ? AND movie_id < ?))"
+  ).bind(q.requested_at, q.requested_at, movieId).first();
+  return Number(ahead && ahead.n || 0) + 1;
+}
+
+async function pumpQueue(env) {
+  const now = Date.now();
+  const maxActive = Math.max(1, Number(env.MAX_CONCURRENT_CONVERSIONS || 2));
+  const active = await activeConversions(env, now);
+  if (active >= maxActive) return [];
+  const qrows = (await env.DB.prepare(
+    "SELECT * FROM convert_queue WHERE state = 'queued' ORDER BY requested_at ASC, movie_id ASC LIMIT ?"
+  ).bind(maxActive - active).all()).results || [];
+  const log = [];
+  for (const q of qrows) {
+    const claim = await env.DB.prepare(
+      "UPDATE convert_queue SET state = 'dispatching', claimed_at = ? WHERE movie_id = ? AND state = 'queued'"
+    ).bind(now, q.movie_id).run();
+    if (!claim.meta || Number(claim.meta.changes || 0) < 1) continue;
+    try {
+      await dispatchConvert(env, q.movie_id, q.file_id || 0);
+      await env.DB.prepare(
+        "UPDATE cache_state SET state = 'dispatching', phase = 'dispatching', error = NULL, updated_at = ? WHERE movie_id = ?"
+      ).bind(now, q.movie_id).run();
+      await env.DB.prepare(
+        "UPDATE convert_queue SET state = 'running', claimed_at = ? WHERE movie_id = ?"
+      ).bind(now, q.movie_id).run();
+      log.push({ movieId: q.movie_id, action: 'dispatched' });
+    } catch (e) {
+      const msg = String(e && e.message || e).slice(0, 300);
+      await env.DB.prepare(
+        "UPDATE cache_state SET state = 'error', phase = 'dispatch_failed', error = ?, updated_at = ? WHERE movie_id = ?"
+      ).bind(msg, now, q.movie_id).run();
+      await env.DB.prepare('DELETE FROM convert_queue WHERE movie_id = ?').bind(q.movie_id).run();
+      log.push({ movieId: q.movie_id, action: 'dispatch_failed', error: msg });
+      // GitHub rate limit / transient failure: don't hammer dispatch for the rest of the queue.
+      break;
+    }
+  }
+  if (log.length) console.log('[queue]', JSON.stringify(log));
+  return log;
+}
+
 async function deleteRelease(env, movieId, kind) {
   const tag = releaseTag(movieId, kind);
   const res = await gh(env, `/repos/${env.GITHUB_REPO}/releases/tags/${encodeURIComponent(tag)}`);
@@ -242,33 +303,62 @@ async function startWatch(env, movie, file, partySize = 1) {
     await env.DB.prepare('INSERT INTO views (movie_id, ts, party_size) VALUES (?,?,?)').bind(movie.id, now, partySize).run();
   } catch (e) { /* non-fatal */ }
   const state = await getState(env, movie.id);
+  let existingQ = null;
+  try { existingQ = await env.DB.prepare('SELECT * FROM convert_queue WHERE movie_id = ?').bind(movie.id).first(); } catch (e) { /* pre-migration */ }
   await env.DB.prepare(
     `INSERT INTO cache_state (movie_id, title, year, state, phase, last_access, updated_at)
      VALUES (?,?,?,?,?,?,?)
      ON CONFLICT(movie_id) DO UPDATE SET title=excluded.title, year=excluded.year, last_access=excluded.last_access`
-  ).bind(movie.id, movie.title, movie.year || null, state ? state.state : 'dispatching', state ? state.phase : 'dispatching', now, now).run();
+  ).bind(movie.id, movie.title, movie.year || null, state ? state.state : 'queued', state ? state.phase : 'queued', now, now).run();
 
   const fileInfo = file ? { header: file.header, quality: file.quality, size: file.size_text } : null;
   if (state && state.state === 'ready' && (state.total_chunks || 0) > 0) {
     return { status: 200, body: { cached: true, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo } };
   }
-  const inflight = state && (state.state === 'converting' || state.state === 'dispatching') && now - (state.updated_at || 0) < 120000;
-  const errCooldown = state && state.state === 'error' && now - (state.updated_at || 0) < 20000;
-  if (!inflight && !errCooldown) {
-    try {
-      await dispatchConvert(env, movie.id, file ? file.id : 0);
-    } catch (e) {
-      const msg = String(e && e.message || e).slice(0, 300);
-      await env.DB.prepare(
-        `UPDATE cache_state SET state='error', phase='dispatch_failed', error=?, updated_at=? WHERE movie_id=?`
-      ).bind(msg, now, movie.id).run();
-      return { status: 502, body: { error: 'dispatch_failed', message: msg, movieId: movie.id } };
-    }
-    await env.DB.prepare(
-      `UPDATE cache_state SET state='dispatching', phase='dispatching', error=NULL, updated_at=? WHERE movie_id=?`
-    ).bind(now, movie.id).run();
+  const inflight = state && (state.state === 'converting' || state.state === 'dispatching')
+    && now - (state.updated_at || 0) < ACTIVE_STALE_MS;
+  if (inflight) {
+    return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: state } };
   }
-  return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: await getState(env, movie.id) } };
+  if (existingQ && (existingQ.state === 'dispatching' || existingQ.state === 'running')
+      && now - (existingQ.claimed_at || 0) < ACTIVE_STALE_MS) {
+    // Queue row already owns an in-flight dispatch (cache_state update may be mid-flight).
+    return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: state, queuePosition: 0 } };
+  }
+  const errCooldown = state && state.state === 'error' && now - (state.updated_at || 0) < 20000;
+  if (errCooldown) {
+    return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: state } };
+  }
+  if (state && state.state === 'queued') {
+    // Already waiting in the queue: keep original position, just make sure the queue pump ran.
+    await pumpQueue(env);
+    return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: await getState(env, movie.id), queuePosition: await queuePosition(env, movie.id) } };
+  }
+  // New request (or retry after error/expiry): enqueue unless the queue is already full.
+  const maxQueue = Math.max(1, Number(env.MAX_QUEUE || 24));
+  if (!existingQ || existingQ.state !== 'queued') {
+    const qrow = await env.DB.prepare("SELECT COUNT(*) AS n FROM convert_queue WHERE state = 'queued'").first();
+    if (Number(qrow && qrow.n || 0) >= maxQueue) {
+      return { status: 429, body: { error: 'queue_full', movieId: movie.id, message: 'Too many movies are waiting to convert. Try again in a few minutes.' } };
+    }
+  }
+  await env.DB.prepare(
+    `INSERT INTO convert_queue (movie_id, file_id, requested_at, state)
+     VALUES (?, ?, ?, 'queued')
+     ON CONFLICT(movie_id) DO UPDATE SET
+       file_id = excluded.file_id,
+       requested_at = CASE WHEN convert_queue.state = 'queued' THEN convert_queue.requested_at ELSE excluded.requested_at END,
+       state = 'queued', claimed_at = NULL`
+  ).bind(movie.id, file ? file.id : 0, now).run();
+  await env.DB.prepare(
+    "UPDATE cache_state SET state = 'queued', phase = 'queued', error = NULL, updated_at = ? WHERE movie_id = ?"
+  ).bind(now, movie.id).run();
+  await pumpQueue(env);
+  const after = await getState(env, movie.id);
+  if (after && after.state === 'error' && after.phase === 'dispatch_failed') {
+    return { status: 502, body: { error: 'dispatch_failed', message: after.error || 'dispatch failed', movieId: movie.id, status: after } };
+  }
+  return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: after, queuePosition: await queuePosition(env, movie.id) } };
 }
 
 // ── poster thumbnails: poster URL -> PNG (wsrv.nl resize) -> raw RGBA pixels ─────
@@ -524,13 +614,17 @@ async function handleManifest(env, movieId) {
   if (st && st.state === 'error') {
     return json({ error: 'conversion_failed', message: st.error || 'conversion failed' }, 404);
   }
-  const needsStart = !st || (st.state !== 'ready' && st.state !== 'converting' && st.state !== 'dispatching') || (st.state === 'expired');
-  if (needsStart) {
+  const activeState = st && (st.state === 'ready' || st.state === 'converting' || st.state === 'dispatching' || st.state === 'queued');
+  if (!activeState) {
     const files = await ensureFiles(env, movie);
     const file = pickFile(files);
     await startWatch(env, movie, file, 1);
+    st = await getState(env, movieId);
   } else {
     await touch(env, movieId, st);
+  }
+  if (st && st.state === 'queued') {
+    return json({ error: 'manifest_not_ready', state: 'queued', queuePosition: await queuePosition(env, movieId) }, 404);
   }
   const waitMs = Number(env.LIVE_SYNC_WAIT_MS || 28000);
   const deadline = Date.now() + waitMs;
@@ -539,10 +633,12 @@ async function handleManifest(env, movieId) {
     if (st && st.duration && (st.chunks_ready || 0) >= 1 && (st.audio_ready || 0) >= 1) break;
     if (st && st.state === 'ready') break;
     if (st && st.state === 'error') break;
-    await sleep(300);
+    if (st && st.state === 'queued') break;
+    await sleep(600);
   }
   st = await getState(env, movieId);
   if (st && st.state === 'error') return json({ error: 'conversion_failed', message: st.error || 'conversion failed' }, 404);
+  if (st && st.state === 'queued') return json({ error: 'manifest_not_ready', state: 'queued', queuePosition: await queuePosition(env, movieId) }, 404);
   if (!st || !st.duration) return json({ error: 'manifest_not_ready', state: st ? st.state : 'idle' }, 404);
   return json(buildManifest(movie, st));
 }
@@ -658,6 +754,12 @@ async function handleProgress(env, request) {
        chunks_ready=excluded.chunks_ready, audio_ready=excluded.audio_ready, chunk_map=excluded.chunk_map, error=excluded.error,
        last_access=excluded.last_access, updated_at=excluded.updated_at`
   ).bind(row.movie_id, row.title, row.year, row.state, row.phase, row.duration, row.total_chunks, row.total_frames, row.chunks_ready, row.audio_ready, row.chunk_map, row.error, row.last_access, row.updated_at).run();
+  if (row.state === 'ready' || row.state === 'error') {
+    try {
+      await env.DB.prepare('DELETE FROM convert_queue WHERE movie_id = ?').bind(movieId).run();
+      await pumpQueue(env);
+    } catch (e) { /* queue table may not exist before migration; ignore */ }
+  }
   return json({ ok: true, state: row.state, chunksReady: row.chunks_ready, audioReady: row.audio_ready });
 }
 
@@ -718,33 +820,75 @@ async function handleResolve(env, request) {
 
 async function handleCache(env) {
   const entries = (await env.DB.prepare('SELECT * FROM cache_state ORDER BY updated_at DESC LIMIT 100').all()).results || [];
-  return json({ idleTtlSec: Number(env.IDLE_TTL_SEC || 300), entries });
+  let queue = [];
+  try { queue = (await env.DB.prepare('SELECT * FROM convert_queue ORDER BY requested_at ASC LIMIT 100').all()).results || []; } catch (e) { /* pre-migration */ }
+  return json({
+    idleTtlSec: Number(env.IDLE_TTL_SEC || 1800),
+    maxConcurrent: Number(env.MAX_CONCURRENT_CONVERSIONS || 2),
+    maxCachedMovies: Number(env.MAX_CACHED_MOVIES || 3),
+    entries, queue,
+  });
 }
 
-// ── cron sweeper: delete release assets of movies idle > IDLE_TTL_SEC ────────
+// ── cron sweeper: expire idle releases, cap the number of cached movies, drain queue ────────
+async function expireMovie(env, movieId, log, reason, now) {
+  const dv = await deleteRelease(env, movieId, 'v');
+  const da = await deleteRelease(env, movieId, 'a');
+  await env.DB.prepare(
+    "UPDATE cache_state SET state='expired', phase='expired', chunks_ready=0, audio_ready=0, chunk_map=NULL, updated_at=? WHERE movie_id=?"
+  ).bind(now, movieId).run();
+  try { await env.DB.prepare('DELETE FROM convert_queue WHERE movie_id = ?').bind(movieId).run(); } catch (e) { /* pre-migration */ }
+  log.push({ movieId, action: 'expired', reason, deletedV: dv, deletedA: da });
+}
+
 async function sweep(env, ttlSecOverride, onlyMovieId) {
   const now = Date.now();
-  const idleMs = (ttlSecOverride != null ? Number(ttlSecOverride) : Number(env.IDLE_TTL_SEC || 300)) * 1000;
+  const idleMs = (ttlSecOverride != null ? Number(ttlSecOverride) : Number(env.IDLE_TTL_SEC || 1800)) * 1000;
+  const maxCached = Math.max(0, Number(env.MAX_CACHED_MOVIES || 3));
   const rows = (await env.DB.prepare('SELECT * FROM cache_state').all()).results || [];
   const log = [];
   for (const st of rows) {
     const movieId = st.movie_id;
     if (onlyMovieId && Number(movieId) !== Number(onlyMovieId)) continue;
     try {
-      if ((st.state === 'converting' || st.state === 'dispatching') && now - (st.updated_at || 0) > 90 * 60 * 1000) {
+      if ((st.state === 'converting' || st.state === 'dispatching') && now - (st.updated_at || 0) > ACTIVE_STALE_MS) {
         await env.DB.prepare("UPDATE cache_state SET state='error', phase='error', error='stale job', updated_at=? WHERE movie_id=?").bind(now, movieId).run();
+        try { await env.DB.prepare('DELETE FROM convert_queue WHERE movie_id = ?').bind(movieId).run(); } catch (e) { /* pre-migration */ }
         log.push({ movieId, action: 'stale-error' });
         continue;
       }
       if (st.state === 'ready' && st.last_access && now - st.last_access > idleMs) {
-        const dv = await deleteRelease(env, movieId, 'v');
-        const da = await deleteRelease(env, movieId, 'a');
-        await env.DB.prepare("UPDATE cache_state SET state='expired', phase='expired', chunks_ready=0, audio_ready=0, chunk_map=NULL, updated_at=? WHERE movie_id=?").bind(now, movieId).run();
-        log.push({ movieId, action: 'expired', deletedV: dv, deletedA: da, idleSec: Math.round((now - st.last_access) / 1000) });
+        await expireMovie(env, movieId, log, 'idle', now);
+        log[log.length - 1].idleSec = Math.round((now - st.last_access) / 1000);
       }
     } catch (e) {
       log.push({ movieId, error: String(e.message || e) });
     }
+  }
+  // LRU cap: keep at most MAX_CACHED_MOVIES ready releases (skip anything watched in the last 2 min).
+  if (!onlyMovieId && maxCached > 0) {
+    let ready = (await env.DB.prepare(
+      "SELECT movie_id, last_access FROM cache_state WHERE state='ready' ORDER BY last_access ASC"
+    ).all()).results || [];
+    for (const r of ready) {
+      if (ready.length <= maxCached) break;
+      if (now - (r.last_access || 0) < 120000) continue; // actively playing
+      try {
+        await expireMovie(env, r.movie_id, log, 'lru', now);
+        ready = ready.filter((x) => x.movie_id !== r.movie_id);
+      } catch (e) {
+        log.push({ movieId: r.movie_id, error: String(e.message || e) });
+      }
+    }
+  }
+  // Stale queue claims: let the queue pump reclaim dead runs.
+  try {
+    await env.DB.prepare(
+      "UPDATE convert_queue SET state='queued', claimed_at=NULL WHERE state IN ('dispatching','running') AND claimed_at < ?"
+    ).bind(now - QUEUE_RUNNING_STALE_MS).run();
+  } catch (e) { /* pre-migration */ }
+  if (!onlyMovieId) {
+    try { await pumpQueue(env); } catch (e) { log.push({ action: 'pumpQueue', error: String(e.message || e) }); }
   }
   if (log.length) console.log('[sweep]', JSON.stringify(log));
   return log;
@@ -771,8 +915,11 @@ export default {
 
       mm = /^\/movie\/(\d+)\/status$/.exec(p);
       if (mm && m === 'GET') {
-        const st = await getState(env, Number(mm[1]));
-        return json(st || { movie_id: Number(mm[1]), state: 'idle', chunks_ready: 0, audio_ready: 0 });
+        const mid = Number(mm[1]);
+        const st = await getState(env, mid);
+        const out = st || { movie_id: mid, state: 'idle', chunks_ready: 0, audio_ready: 0 };
+        try { out.queue_position = await queuePosition(env, mid); } catch (e) { /* pre-migration */ }
+        return json(out);
       }
 
       mm = /^\/live\/(\d+)\/manifest\.json$/.exec(p);

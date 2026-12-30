@@ -33,10 +33,19 @@ CREATE TABLE IF NOT EXISTS cache_state (
   total_frames INTEGER,
   chunks_ready INTEGER NOT NULL DEFAULT 0,
   audio_ready INTEGER NOT NULL DEFAULT 0,
+  chunk_map TEXT,
   error TEXT,
   last_access INTEGER,
   updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS convert_queue (
+  movie_id INTEGER PRIMARY KEY,
+  file_id INTEGER,
+  requested_at INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued',
+  claimed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_convert_queue_state ON convert_queue(state, requested_at);
 CREATE TABLE IF NOT EXISTS views (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   movie_id INTEGER NOT NULL,
