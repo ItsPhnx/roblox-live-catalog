@@ -404,38 +404,47 @@ async function main() {
   for (const t of timers) clearInterval(t);
   await sleep(300);
 
-  // drain video uploads
-  for (let i = 0; i < 1800 && !stop; i++) {
+  // drain video uploads: wait for any in-flight timer pump, then keep pumping until no chunks remain
+  let lastVideo = -1, videoStall = 0;
+  while (!stop) {
     await pumpVideo();
-    if (!videoBusy) {
-      const cur = path.join(P.chunks, `chunk_${pad5(nextVideo)}.m1v`);
-      if (!fs.existsSync(cur) || !fs.statSync(cur).size) break;
-    }
+    while (videoBusy && !stop) await sleep(50);
+    const cur = path.join(P.chunks, `chunk_${pad5(nextVideo)}.m1v`);
+    if (!fs.existsSync(cur) || !fs.statSync(cur).size) break;
+    if (videoUploaded === lastVideo) {
+      if (++videoStall > 600) throw new Error(`video upload stalled at ${videoUploaded}/${nextVideo}`);
+    } else { videoStall = 0; lastVideo = videoUploaded; }
     await sleep(100);
   }
-  // drain audio encodes + uploads
+  // drain audio encodes + uploads until every wav is encoded and uploaded
   let stall = 0;
-  for (let i = 0; i < 7200 && !stop; i++) {
+  while (!stop) {
     pumpAudio();
     const allUploaded = audioContig >= nextAudio && inFlightUploads === 0 && audioDone.size === 0;
-    if (workers.every((wk) => wk.busy === null || wk.dead) && retryAudio.length === 0 && allUploaded) {
-      const w = path.join(P.wav, `audio_${pad5(nextAudio)}.wav`);
-      if (!fs.existsSync(w)) { if (++stall > 40) break; } else stall = 0;
+    const workersIdle = workers.every((wk) => wk.busy === null || wk.dead);
+    const wavNext = path.join(P.wav, `audio_${pad5(nextAudio)}.wav`);
+    const hasMoreWav = fs.existsSync(wavNext) && fs.statSync(wavNext).size > 0;
+    if (workersIdle && retryAudio.length === 0 && allUploaded && !hasMoreWav) {
+      if (++stall > 60) break;
     } else stall = 0;
     await sleep(100);
   }
+  await sleep(400); // let any final upload promise settle
   audioClosed = true;
   for (const wk of workers) { try { wk.proc.stdin.write('quit\n'); } catch {} try { wk.proc.kill(); } catch {} }
 
   if (errors.length) throw new Error(errors.slice(0, 5).join(' | '));
   if (code !== 0) throw new Error(`ffmpeg exit ${code}: ${ffErr.slice(-400)}`);
+  const chunkFiles = fs.existsSync(P.chunks) ? fs.readdirSync(P.chunks).filter((f) => f.endsWith('.m1v') && fs.statSync(path.join(P.chunks, f)).size > 0).length : 0;
   if (audioContig !== nextAudio) throw new Error(`audio incomplete: ${audioContig}/${nextAudio}`);
-  if (videoUploaded !== nextVideo) throw new Error(`video incomplete: ${videoUploaded}/${nextVideo}`);
+  if (videoUploaded !== nextVideo || videoUploaded !== chunkFiles) throw new Error(`video incomplete: uploaded=${videoUploaded} dispatch=${nextVideo} files=${chunkFiles}`);
 
-  console.log(`[done] video=${videoUploaded} audio=${audioContig} duration=${duration}`);
+  const totalFrames = Math.round(duration * fps);
+  const totalChunks = Math.max(videoUploaded, Math.ceil(totalFrames / (fps * cs)));
+  console.log(`[done] video=${videoUploaded} audio=${audioContig} duration=${duration} totalFrames=${totalFrames} totalChunks=${totalChunks}`);
   await progress({
     state: 'ready', phase: 'ready', complete: true,
-    duration, chunksReady: videoUploaded, audioReady: audioContig, totalChunks: videoUploaded,
+    duration, chunksReady: videoUploaded, audioReady: audioContig, totalChunks, totalFrames,
   }, { force: true, retries: 8 });
   fs.rmSync(OUT, { recursive: true, force: true });
 }
