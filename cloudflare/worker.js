@@ -53,6 +53,17 @@ async function httpGet(url) {
 // 4khdhub blocks Cloudflare Worker egress (CF error 1106), so live search uses Cinemeta
 // (keyless Stremio metadata: IMDb id, name, year, poster). The Action converter resolves the
 // actual 4khdhub page + files when a movie is watched.
+async function fetchCinemetaMeta(kind, imdb) {
+  try {
+    const r = await fetch(`https://v3-cinemeta.strem.io/meta/${kind}/${imdb}.json`, {
+      headers: { accept: 'application/json', 'user-agent': UA },
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j && j.meta ? j.meta : null;
+  } catch (e) { return null; }
+}
+
 async function searchCinemeta(query) {
   const q = encodeURIComponent(query);
   const urls = [
@@ -79,6 +90,7 @@ async function searchCinemeta(query) {
     seen.add(key);
     const yearM = /(\d{4})/.exec(String(meta.releaseInfo || ''));
     out.push({
+      imdb,
       slug: `imdb-${meta.kind}-${imdb}`,
       title: String(meta.name).trim(),
       year: yearM ? Number(yearM[1]) : null,
@@ -86,7 +98,20 @@ async function searchCinemeta(query) {
       poster: meta.poster || null,
     });
   }
-  return out;
+  // Pull per-title metrics (Cinemeta search results carry no popularity/rating) for the top
+  // movie + series candidates, then sort by popularity (ties keep relevance order).
+  const topMovies = out.filter((x) => x.kind === 'movie').slice(0, 10);
+  const topSeries = out.filter((x) => x.kind === 'series').slice(0, 6);
+  const chosen = [...topMovies, ...topSeries];
+  await Promise.all(chosen.map(async (item, idx) => {
+    item._idx = idx;
+    const meta = await fetchCinemetaMeta(item.kind, item.imdb);
+    item.popularity = meta && typeof meta.popularity === 'number' ? meta.popularity : 0;
+    item.rating = meta && meta.imdbRating ? (parseFloat(meta.imdbRating) || 0) : 0;
+  }));
+  chosen.sort((a, b) => (b.popularity - a.popularity) || (a._idx - b._idx));
+  const chosenSet = new Set(chosen);
+  return [...chosen, ...out.filter((x) => !chosenSet.has(x))];
 }
 
 function parseMoviePage(html) {
@@ -220,8 +245,7 @@ async function startWatch(env, movie, file, partySize = 1) {
   await env.DB.prepare(
     `INSERT INTO cache_state (movie_id, title, year, state, phase, last_access, updated_at)
      VALUES (?,?,?,?,?,?,?)
-     ON CONFLICT(movie_id) DO UPDATE SET title=excluded.title, year=excluded.year,
-       last_access=excluded.last_access, updated_at=excluded.updated_at`
+     ON CONFLICT(movie_id) DO UPDATE SET title=excluded.title, year=excluded.year, last_access=excluded.last_access`
   ).bind(movie.id, movie.title, movie.year || null, state ? state.state : 'dispatching', state ? state.phase : 'dispatching', now, now).run();
 
   const fileInfo = file ? { header: file.header, quality: file.quality, size: file.size_text } : null;
@@ -229,13 +253,142 @@ async function startWatch(env, movie, file, partySize = 1) {
     return { status: 200, body: { cached: true, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo } };
   }
   const inflight = state && (state.state === 'converting' || state.state === 'dispatching') && now - (state.updated_at || 0) < 120000;
-  if (!inflight) {
-    await dispatchConvert(env, movie.id, file ? file.id : 0);
+  const errCooldown = state && state.state === 'error' && now - (state.updated_at || 0) < 20000;
+  if (!inflight && !errCooldown) {
+    try {
+      await dispatchConvert(env, movie.id, file ? file.id : 0);
+    } catch (e) {
+      const msg = String(e && e.message || e).slice(0, 300);
+      await env.DB.prepare(
+        `UPDATE cache_state SET state='error', phase='dispatch_failed', error=?, updated_at=? WHERE movie_id=?`
+      ).bind(msg, now, movie.id).run();
+      return { status: 502, body: { error: 'dispatch_failed', message: msg, movieId: movie.id } };
+    }
     await env.DB.prepare(
       `UPDATE cache_state SET state='dispatching', phase='dispatching', error=NULL, updated_at=? WHERE movie_id=?`
     ).bind(now, movie.id).run();
   }
   return { status: 202, body: { cached: false, movieId: movie.id, fileId: file ? file.id : 0, file: fileInfo, status: await getState(env, movie.id) } };
+}
+
+// ── poster thumbnails: poster URL -> PNG (wsrv.nl resize) -> raw RGBA pixels ─────
+// Roblox clients can't load arbitrary remote images, so the lobby paints the RGBA
+// buffer into an EditableImage (no Roblox asset upload per title).
+const POSTER_W = 64;
+const POSTER_H = 96;
+const posterMemCache = new Map();
+
+async function inflateZlib(u8) {
+  try {
+    const ds = new DecompressionStream('deflate');
+    const buf = await new Response(new Blob([u8]).stream().pipeThrough(ds)).arrayBuffer();
+    return new Uint8Array(buf);
+  } catch (e) {
+    const ds = new DecompressionStream('deflate-raw');
+    const buf = await new Response(new Blob([u8.subarray(2)]).stream().pipeThrough(ds)).arrayBuffer();
+    return new Uint8Array(buf);
+  }
+}
+
+async function decodePngToRgba(u8) {
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let pos = 8, w = 0, h = 0, bitDepth = 0, colorType = 0;
+  const idat = [];
+  let palette = null, trns = null;
+  while (pos + 8 <= u8.length) {
+    const len = dv.getUint32(pos);
+    const type = String.fromCharCode(u8[pos + 4], u8[pos + 5], u8[pos + 6], u8[pos + 7]);
+    const data = u8.subarray(pos + 8, pos + 8 + len);
+    if (type === 'IHDR') {
+      w = dv.getUint32(pos + 8); h = dv.getUint32(pos + 12);
+      bitDepth = u8[pos + 16]; colorType = u8[pos + 17];
+      if (u8[pos + 20] !== 0) throw new Error('interlaced png unsupported');
+    } else if (type === 'PLTE') palette = data.slice();
+    else if (type === 'tRNS') trns = data.slice();
+    else if (type === 'IDAT') idat.push(data);
+    else if (type === 'IEND') break;
+    pos += 12 + len;
+  }
+  if (bitDepth !== 8 || ![0, 2, 3, 6].includes(colorType)) throw new Error(`png format bit=${bitDepth} color=${colorType}`);
+  let total = 0;
+  for (const c of idat) total += c.length;
+  const z = new Uint8Array(total);
+  let off = 0;
+  for (const c of idat) { z.set(c, off); off += c.length; }
+  const raw = await inflateZlib(z);
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 1;
+  const stride = w * bpp;
+  const out = new Uint8Array(w * h * 4);
+  let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
+  for (let y = 0; y < h; y++) {
+    const base = y * (stride + 1);
+    const f = raw[base];
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? cur[x - bpp] : 0;
+      const b = prev[x];
+      const c = x >= bpp ? prev[x - bpp] : 0;
+      let v = raw[base + 1 + x];
+      if (f === 1) v = (v + a) & 255;
+      else if (f === 2) v = (v + b) & 255;
+      else if (f === 3) v = (v + ((a + b) >> 1)) & 255;
+      else if (f === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+      } else if (f !== 0) throw new Error(`png filter ${f}`);
+      cur[x] = v;
+    }
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      if (colorType === 6) {
+        out[o] = cur[x * 4]; out[o + 1] = cur[x * 4 + 1]; out[o + 2] = cur[x * 4 + 2]; out[o + 3] = cur[x * 4 + 3];
+      } else if (colorType === 2) {
+        out[o] = cur[x * 3]; out[o + 1] = cur[x * 3 + 1]; out[o + 2] = cur[x * 3 + 2]; out[o + 3] = 255;
+      } else if (colorType === 0) {
+        const g = cur[x]; out[o] = g; out[o + 1] = g; out[o + 2] = g; out[o + 3] = 255;
+      } else {
+        const pi = cur[x] * 3;
+        out[o] = palette[pi]; out[o + 1] = palette[pi + 1]; out[o + 2] = palette[pi + 2];
+        out[o + 3] = trns && cur[x] < trns.length ? trns[cur[x]] : 255;
+      }
+    }
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  return { w, h, rgba: out };
+}
+
+async function handlePoster(env, movieId) {
+  const movie = await getMovie(env, movieId);
+  if (!movie) return json({ error: 'movie_not_found' }, 404);
+  const poster = (movie.poster || '').trim();
+  if (!/^https?:\/\//i.test(poster)) return json({ error: 'no_poster' }, 404);
+  const cacheUrl = `https://roblox-live-catalog.internal/poster/${movie.id}/${encodeURIComponent(poster).slice(-80)}`;
+  try {
+    const hit = await caches.default.match(cacheUrl);
+    if (hit) return new Response(hit.body, {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream', 'cache-control': 'public, max-age=86400', 'x-poster-width': String(POSTER_W), 'x-poster-height': String(POSTER_H), 'access-control-allow-origin': '*' },
+    });
+  } catch (e) { /* cache api unavailable */ }
+  const mem = posterMemCache.get(cacheUrl);
+  let rgba = mem;
+  if (!rgba) {
+    const src = `https://images.weserv.nl/?url=${encodeURIComponent(poster)}&w=${POSTER_W}&h=${POSTER_H}&fit=cover&output=png`;
+    const r = await fetch(src, { headers: { 'user-agent': UA } });
+    if (!r.ok) return json({ error: 'poster_fetch_failed', status: r.status }, 502);
+    const png = new Uint8Array(await r.arrayBuffer());
+    const dec = await decodePngToRgba(png);
+    if (dec.w !== POSTER_W || dec.h !== POSTER_H) return json({ error: 'poster_bad_size', w: dec.w, h: dec.h }, 502);
+    rgba = dec.rgba;
+    if (posterMemCache.size > 300) posterMemCache.clear();
+    posterMemCache.set(cacheUrl, rgba);
+  }
+  const resp = new Response(rgba, {
+    status: 200,
+    headers: { 'content-type': 'application/octet-stream', 'cache-control': 'public, max-age=86400', 'x-poster-width': String(POSTER_W), 'x-poster-height': String(POSTER_H), 'access-control-allow-origin': '*' },
+  });
+  try { await caches.default.put(cacheUrl, resp.clone()); } catch (e) { /* ignore */ }
+  return resp;
 }
 
 // ── synthetic manifest (VideoClient/VideoServer compatible) ──────────────────
@@ -272,44 +425,83 @@ function buildManifest(movie, st) {
 async function handleSearch(env, url) {
   const q = (url.searchParams.get('q') || '').trim();
   const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') || 25) || 25));
-  const like = `%${q.replace(/[%_]/g, '')}%`;
-  let rows = q
-    ? ((await env.DB.prepare(
-        `SELECT m.id, m.slug, m.title, m.year, m.kind, m.poster,
-           (SELECT COUNT(*) FROM files f WHERE f.movie_id = m.id) AS files
-         FROM movies m WHERE m.title LIKE ? COLLATE NOCASE OR m.slug LIKE ? COLLATE NOCASE
-         ORDER BY (m.year IS NULL), m.year DESC, m.updated_at DESC LIMIT ?`
-      ).bind(like, like, limit).all()).results || [])
-    : ((await env.DB.prepare(
-        `SELECT m.id, m.slug, m.title, m.year, m.kind, m.poster,
-           (SELECT COUNT(*) FROM files f WHERE f.movie_id = m.id) AS files
-         FROM movies m ORDER BY m.id LIMIT ?`
-      ).bind(limit).all()).results || []);
-
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const out = [];
+  const seenIds = new Set();
+  const seenKeys = new Set();
   let liveError = null;
-  if (q.length >= 2 && rows.length < 5) {
-    try {
-      const live = await searchCinemeta(q);
-      const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-      for (const item of live) {
-        if (rows.length >= limit) break;
-        if (rows.some((r) => norm(r.title) === norm(item.title) && (r.year || null) === (item.year || null))) continue;
-        let row = await env.DB.prepare('SELECT id, slug, title, year, kind, poster FROM movies WHERE slug = ? LIMIT 1').bind(item.slug).first();
-        if (!row) {
-          try {
-            await env.DB.prepare('INSERT OR IGNORE INTO movies (slug, title, year, kind, poster, page_url, updated_at) VALUES (?,?,?,?,?,?,?)')
-              .bind(item.slug, item.title, item.year, item.kind, item.poster || null, '', Date.now()).run();
-          } catch (e) { /* race */ }
-          row = await env.DB.prepare('SELECT id, slug, title, year, kind, poster FROM movies WHERE slug = ? LIMIT 1').bind(item.slug).first();
-        }
-        if (row && !rows.some((r) => r.id === row.id)) {
-          const fc = await env.DB.prepare('SELECT COUNT(*) AS c FROM files WHERE movie_id = ?').bind(row.id).first();
-          rows.push({ ...row, files: fc ? fc.c : 0 });
-        }
+
+  if (q.length >= 2) {
+    // Cinemeta results sorted by popularity first, then D1 matches.
+    let live = [];
+    try { live = await searchCinemeta(q); } catch (e) { liveError = String(e && e.message || e); }
+    live = live.slice(0, limit);
+    if (live.length) {
+      const now = Date.now();
+      const slugs = live.map((i) => i.slug);
+      const ph = slugs.map(() => '?').join(',');
+      const sel = `SELECT id, slug, title, year, kind, poster FROM movies WHERE slug IN (${ph})`;
+      let existing = (await env.DB.prepare(sel).bind(...slugs).all()).results || [];
+      const bySlug = new Map(existing.map((r) => [r.slug, r]));
+      const missing = live.filter((i) => !bySlug.has(i.slug));
+      for (let i = 0; i < missing.length; i += 8) {
+        const chunk = missing.slice(i, i + 8);
+        const vals = chunk.map(() => '(?,?,?,?,?,?,?)').join(',');
+        const binds = [];
+        for (const it of chunk) binds.push(it.slug, it.title, it.year, it.kind, it.poster || null, '', now);
+        try {
+          await env.DB.prepare(`INSERT OR IGNORE INTO movies (slug, title, year, kind, poster, page_url, updated_at) VALUES ${vals}`).bind(...binds).run();
+        } catch (e) { /* race */ }
       }
-    } catch (e) { liveError = String(e && e.message || e); }
+      if (missing.length) {
+        existing = (await env.DB.prepare(sel).bind(...slugs).all()).results || [];
+        bySlug.clear();
+        for (const r of existing) bySlug.set(r.slug, r);
+      }
+      const ids = existing.map((r) => r.id);
+      const counts = new Map();
+      if (ids.length) {
+        const iph = ids.map(() => '?').join(',');
+        const crow = (await env.DB.prepare(`SELECT movie_id, COUNT(*) AS c FROM files WHERE movie_id IN (${iph}) GROUP BY movie_id`).bind(...ids).all()).results || [];
+        for (const r of crow) counts.set(r.movie_id, r.c);
+      }
+      for (const item of live) {
+        if (out.length >= limit) break;
+        const row = bySlug.get(item.slug);
+        if (!row) continue;
+        const key = `${norm(row.title)}|${row.year || ''}`;
+        if (seenIds.has(row.id) || seenKeys.has(key)) continue;
+        out.push({ ...row, files: counts.get(row.id) || 0, popularity: item.popularity || 0, rating: item.rating || 0 });
+        seenIds.add(row.id);
+        seenKeys.add(key);
+      }
+    }
   }
-  return json({ query: q, results: rows.slice(0, limit), ...(liveError ? { liveError } : {}) });
+
+  if (out.length < limit) {
+    const like = `%${q.replace(/[%_]/g, '')}%`;
+    const rows = q
+      ? ((await env.DB.prepare(
+          `SELECT m.id, m.slug, m.title, m.year, m.kind, m.poster,
+             (SELECT COUNT(*) FROM files f WHERE f.movie_id = m.id) AS files
+           FROM movies m WHERE m.title LIKE ? COLLATE NOCASE OR m.slug LIKE ? COLLATE NOCASE
+           ORDER BY (m.year IS NULL), m.year DESC, m.updated_at DESC LIMIT ?`
+        ).bind(like, like, limit).all()).results || [])
+      : ((await env.DB.prepare(
+          `SELECT m.id, m.slug, m.title, m.year, m.kind, m.poster,
+             (SELECT COUNT(*) FROM files f WHERE f.movie_id = m.id) AS files
+           FROM movies m ORDER BY m.id LIMIT ?`
+        ).bind(limit).all()).results || []);
+    for (const r of rows) {
+      if (out.length >= limit) break;
+      const key = `${norm(r.title)}|${r.year || ''}`;
+      if (seenIds.has(r.id) || seenKeys.has(key)) continue;
+      out.push(r);
+      seenIds.add(r.id);
+      seenKeys.add(key);
+    }
+  }
+  return json({ query: q, results: out.slice(0, limit), ...(liveError ? { liveError } : {}) });
 }
 
 async function handleWatch(env, request, movieId) {
@@ -327,6 +519,11 @@ async function handleManifest(env, movieId) {
   const movie = await getMovie(env, movieId);
   if (!movie) return json({ error: 'movie_not_found' }, 404);
   let st = await getState(env, movieId);
+  // A recorded failure is surfaced to the theater instead of triggering conversion storms.
+  // Only an explicit /movie/:id/watch (user pressing Play again) redispatches.
+  if (st && st.state === 'error') {
+    return json({ error: 'conversion_failed', message: st.error || 'conversion failed' }, 404);
+  }
   const needsStart = !st || (st.state !== 'ready' && st.state !== 'converting' && st.state !== 'dispatching') || (st.state === 'expired');
   if (needsStart) {
     const files = await ensureFiles(env, movie);
@@ -345,6 +542,7 @@ async function handleManifest(env, movieId) {
     await sleep(300);
   }
   st = await getState(env, movieId);
+  if (st && st.state === 'error') return json({ error: 'conversion_failed', message: st.error || 'conversion failed' }, 404);
   if (!st || !st.duration) return json({ error: 'manifest_not_ready', state: st ? st.state : 'idle' }, 404);
   return json(buildManifest(movie, st));
 }
@@ -382,26 +580,45 @@ async function handleFile(env, url, movieId, kind, idx) {
     st = await getState(env, movieId);
   }
   await touch(env, movieId, st);
-  const tag = releaseTag(movieId, kind);
-  const name = kind === 'v' ? `chunk_${pad5(idx)}.m1v` : `audio_${pad5(idx)}.v4a`;
+  let tag = releaseTag(movieId, kind);
+  let name = kind === 'v' ? `chunk_${pad5(idx)}.m1v` : `audio_${pad5(idx)}.v4a`;
+  let range = null;
+  if (st.chunk_map) {
+    let map = null;
+    try { map = JSON.parse(st.chunk_map); } catch (e) { map = null; }
+    const ent = map && map[idx];
+    if (!ent || ent.length < 5) return json({ error: 'bad_chunk_map' }, 502);
+    tag = releaseTag(movieId, 'v');
+    name = `bundle_${pad5(Number(ent[0]))}.bin`;
+    range = kind === 'v'
+      ? [Number(ent[1]), Number(ent[2])]
+      : [Number(ent[3]), Number(ent[4])];
+    if (!(range[1] > 0)) return json({ error: 'empty_chunk' }, 502);
+  }
   const loc = `https://github.com/${env.GITHUB_REPO}/releases/download/${tag}/${name}`;
-  if (url.searchParams.get('redir') === '1') {
+  if (url.searchParams.get('redir') === '1' && !range) {
     return new Response(null, { status: 302, headers: { location: loc, 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
   }
   let assetUrl;
   try { assetUrl = await resolveAssetUrl(loc); } catch (e) {
     return json({ error: 'asset_unavailable', detail: String(e && e.message || e) }, 502);
   }
-  const r = await fetch(assetUrl, { headers: { 'user-agent': UA } });
+  const fetchHeaders = { 'user-agent': UA };
+  if (range) fetchHeaders.range = `bytes=${range[0]}-${range[0] + range[1] - 1}`;
+  const r = await fetch(assetUrl, { headers: fetchHeaders });
   if (!r.ok || !r.body) return json({ error: 'asset_unavailable', status: r.status }, 502);
   const headers = new Headers({
     'content-type': 'application/octet-stream',
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
+    'content-length': String(range ? range[1] : (r.headers.get('content-length') || '')),
   });
-  const len = r.headers.get('content-length');
-  if (len) headers.set('content-length', len);
-  return new Response(r.body, { status: 200, headers });
+  if (!range) return new Response(r.body, { status: 200, headers });
+  if (r.status === 206) return new Response(r.body, { status: 200, headers });
+  // Defensive: if a CDN ignored Range, slice locally.
+  const full = new Uint8Array(await r.arrayBuffer());
+  const slice = full.subarray(range[0], range[0] + range[1]);
+  return new Response(slice, { status: 200, headers });
 }
 
 async function handleProgress(env, request) {
@@ -416,29 +633,31 @@ async function handleProgress(env, request) {
   const prev = await getState(env, movieId);
   const state = b.state || (prev && prev.state) || 'converting';
   const complete = !!b.complete || state === 'ready';
+  const reset = b.resetChunks === true;
   const row = {
     movie_id: movieId,
     title: movie.title,
     year: movie.year || null,
     state: complete ? 'ready' : state,
     phase: b.phase || (prev && prev.phase) || state,
-    duration: b.duration != null ? Number(b.duration) : (prev && prev.duration != null ? prev.duration : null),
-    total_chunks: b.totalChunks != null ? Number(b.totalChunks) : (prev ? prev.total_chunks : null),
-    total_frames: b.totalFrames != null ? Number(b.totalFrames) : (prev ? prev.total_frames : null),
-    chunks_ready: b.chunksReady != null ? Number(b.chunksReady) : (complete ? (prev ? prev.chunks_ready : 0) : (prev ? prev.chunks_ready : 0)),
-    audio_ready: b.audioReady != null ? Number(b.audioReady) : (prev ? prev.audio_ready : 0),
+    duration: reset ? null : (b.duration != null ? Number(b.duration) : (prev && prev.duration != null ? prev.duration : null)),
+    total_chunks: reset ? null : (b.totalChunks != null ? Number(b.totalChunks) : (prev ? prev.total_chunks : null)),
+    total_frames: reset ? null : (b.totalFrames != null ? Number(b.totalFrames) : (prev ? prev.total_frames : null)),
+    chunks_ready: reset ? 0 : (b.chunksReady != null ? Number(b.chunksReady) : (prev ? prev.chunks_ready : 0)),
+    audio_ready: reset ? 0 : (b.audioReady != null ? Number(b.audioReady) : (prev ? prev.audio_ready : 0)),
+    chunk_map: reset ? null : (b.chunkMap != null ? JSON.stringify(b.chunkMap) : (prev ? prev.chunk_map : null)),
     error: b.error || null,
     last_access: now,
     updated_at: now,
   };
   await env.DB.prepare(
-    `INSERT INTO cache_state (movie_id, title, year, state, phase, duration, total_chunks, total_frames, chunks_ready, audio_ready, error, last_access, updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `INSERT INTO cache_state (movie_id, title, year, state, phase, duration, total_chunks, total_frames, chunks_ready, audio_ready, chunk_map, error, last_access, updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(movie_id) DO UPDATE SET title=excluded.title, year=excluded.year, state=excluded.state, phase=excluded.phase,
        duration=excluded.duration, total_chunks=excluded.total_chunks, total_frames=excluded.total_frames,
-       chunks_ready=excluded.chunks_ready, audio_ready=excluded.audio_ready, error=excluded.error,
+       chunks_ready=excluded.chunks_ready, audio_ready=excluded.audio_ready, chunk_map=excluded.chunk_map, error=excluded.error,
        last_access=excluded.last_access, updated_at=excluded.updated_at`
-  ).bind(row.movie_id, row.title, row.year, row.state, row.phase, row.duration, row.total_chunks, row.total_frames, row.chunks_ready, row.audio_ready, row.error, row.last_access, row.updated_at).run();
+  ).bind(row.movie_id, row.title, row.year, row.state, row.phase, row.duration, row.total_chunks, row.total_frames, row.chunks_ready, row.audio_ready, row.chunk_map, row.error, row.last_access, row.updated_at).run();
   return json({ ok: true, state: row.state, chunksReady: row.chunks_ready, audioReady: row.audio_ready });
 }
 
@@ -520,7 +739,7 @@ async function sweep(env, ttlSecOverride, onlyMovieId) {
       if (st.state === 'ready' && st.last_access && now - st.last_access > idleMs) {
         const dv = await deleteRelease(env, movieId, 'v');
         const da = await deleteRelease(env, movieId, 'a');
-        await env.DB.prepare("UPDATE cache_state SET state='expired', phase='expired', chunks_ready=0, audio_ready=0, updated_at=? WHERE movie_id=?").bind(now, movieId).run();
+        await env.DB.prepare("UPDATE cache_state SET state='expired', phase='expired', chunks_ready=0, audio_ready=0, chunk_map=NULL, updated_at=? WHERE movie_id=?").bind(now, movieId).run();
         log.push({ movieId, action: 'expired', deletedV: dv, deletedA: da, idleSec: Math.round((now - st.last_access) / 1000) });
       }
     } catch (e) {
@@ -558,6 +777,9 @@ export default {
 
       mm = /^\/live\/(\d+)\/manifest\.json$/.exec(p);
       if (mm && m === 'GET') return handleManifest(env, Number(mm[1]));
+
+      mm = /^\/poster\/(\d+)\.rgba$/.exec(p);
+      if (mm && m === 'GET') return handlePoster(env, Number(mm[1]));
 
       mm = /^\/live\/(\d+)\/chunk_(\d+)\.m1v$/.exec(p);
       if (mm && m === 'GET') return handleFile(env, url, Number(mm[1]), 'v', Number(mm[2]));

@@ -23,8 +23,9 @@ const FFPROBE = process.env.FFPROBE || 'ffprobe';
 const PYTHON = process.env.PYTHON || 'python3';
 const W = 1088, H = 608, FPS = 24, CS = 10, GOP = 60, VBIT = '1800k', MAXRATE = '2600k';
 const AUDIO_CONC = Number(process.env.AUDIO_CONCURRENCY || 4);
+const BUNDLE_SIZE = Math.max(1, Number(process.env.BUNDLE_CHUNKS || 4));
 const OUT = path.resolve(process.env.OUT_DIR || 'out');
-const P = { chunks: path.join(OUT, 'chunks'), wav: path.join(OUT, 'wav'), audio: path.join(OUT, 'audio'), head: path.join(OUT, 'head.mkv') };
+const P = { chunks: path.join(OUT, 'chunks'), wav: path.join(OUT, 'wav'), audio: path.join(OUT, 'audio'), bundles: path.join(OUT, 'bundles'), head: path.join(OUT, 'head.mkv') };
 const pad5 = (n) => String(n).padStart(5, '0');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -254,11 +255,11 @@ async function fetchJob() {
 
 async function main() {
   if (!HUB || !INTERNAL_KEY || !MOVIE_ID || !GH_TOKEN || !GH_REPO) throw new Error('missing env (HUB_URL/INTERNAL_KEY/MOVIE_ID/GH_TOKEN/GH_REPO)');
-  for (const d of [P.chunks, P.wav, P.audio]) fs.mkdirSync(d, { recursive: true });
+  for (const d of [P.chunks, P.wav, P.audio, P.bundles]) fs.mkdirSync(d, { recursive: true });
 
   let job = await fetchJob();
   console.log(`[job] movie=${job.movieId} "${job.title}" file=${job.fileId} (${job.header || ''})`);
-  await progress({ state: 'converting', phase: 'resolving' }, { force: true });
+  await progress({ state: 'converting', phase: 'resolving', resetChunks: true }, { force: true });
   if (!job.hubcloud_url) {
     const resolved = await resolveOn4k(job);
     job = { ...job, ...resolved, title: resolved.title || job.title };
@@ -285,8 +286,7 @@ async function main() {
   console.log(`[probe] duration=${duration}s audioOrdinal=${probe.audioOrdinal}`);
   await progress({ state: 'converting', phase: 'converting', duration }, { force: true });
 
-  const relV = await ensureRelease(`live-${MOVIE_ID}-v`, `live-${MOVIE_ID} video chunks`);
-  const relA = await ensureRelease(`live-${MOVIE_ID}-a`, `live-${MOVIE_ID} audio chunks`);
+  const relV = await ensureRelease(`live-${MOVIE_ID}-v`, `live-${MOVIE_ID} bundled chunks`);
 
   const fps = FPS, cs = CS, gop = GOP;
   const bufsize = `${parseInt(MAXRATE, 10) * 2}${MAXRATE.replace(/[0-9]/g, '')}`;
@@ -317,9 +317,12 @@ async function main() {
   let nextVideo = 0, videoUploaded = 0;
   let nextAudio = 0, audioContig = 0;
   const audioDone = new Set();
+  const audioEncoded = new Set();
+  const chunkMap = [];
+  let nextBundle = 0;
+  let bundleStart = 0;
   let ffClosed = false;
   let stop = false;
-  let inFlightUploads = 0;
   const errors = [];
 
   const trackAudio = (idx) => {
@@ -327,7 +330,7 @@ async function main() {
     while (audioDone.has(audioContig)) { audioDone.delete(audioContig); audioContig++; }
   };
 
-  // video pump: finalize chunk file -> upload -> advance contiguous counter
+  // video watcher: a segmented .m1v is complete once the next segment exists (or ffmpeg exits)
   let videoBusy = false;
   const pumpVideo = async () => {
     if (videoBusy || stop) return;
@@ -338,12 +341,7 @@ async function main() {
         const nxt = path.join(P.chunks, `chunk_${pad5(nextVideo + 1)}.m1v`);
         if (!fs.existsSync(cur) || !fs.statSync(cur).size) break;
         if (!fs.existsSync(nxt) && !ffClosed) break;
-        const size = fs.statSync(cur).size;
-        await uploadAsset(relV.upload_url, cur, `chunk_${pad5(nextVideo)}.m1v`);
         nextVideo++;
-        videoUploaded = nextVideo;
-        console.log(`[video] uploaded chunk ${nextVideo - 1} (${size} bytes)`);
-        await progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig });
       }
     } catch (e) {
       errors.push(`video: ${e.message}`);
@@ -352,7 +350,7 @@ async function main() {
     videoBusy = false;
   };
 
-  // audio workers: persistent python processes, upload each .v4a when encoded
+  // audio workers: persistent python processes encode each .v4a; files stay on disk for bundling
   const workers = [];
   let audioClosed = false;
   const retryAudio = [];
@@ -376,21 +374,8 @@ async function main() {
         wk.busy = null;
         if (idx === null || idx === undefined) continue;
         if (res.ok) {
-          inFlightUploads++;
-          (async () => {
-            try {
-              const out = path.join(P.audio, `audio_${pad5(idx)}.v4a`);
-              await uploadAsset(relA.upload_url, out, `audio_${pad5(idx)}.v4a`);
-              trackAudio(idx);
-              fs.rmSync(out, { force: true });
-              await progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig });
-            } catch (e) {
-              errors.push(`audio-upload ${idx}: ${e.message}`);
-              retryAudio.push(idx);
-            } finally {
-              inFlightUploads--;
-            }
-          })();
+          audioEncoded.add(idx);
+          trackAudio(idx);
         } else {
           console.error(`[audio] encode ${idx} failed: ${res.error}`);
           retryAudio.push(idx);
@@ -428,7 +413,7 @@ async function main() {
         const nxt = path.join(P.wav, `audio_${pad5(nextAudio + 1)}.wav`);
         if (!fs.existsSync(nxt) && !ffClosed) break;
         if (!fs.statSync(w).size) break;
-        const idle = workers.find((wk) => wk.busy === null && !wk.dead && !wk.uploading);
+        const idle = workers.find((wk) => wk.busy === null && !wk.dead);
         if (!idle) break;
         const idx = nextAudio++;
         const o = path.join(P.audio, `audio_${pad5(idx)}.v4a`);
@@ -439,9 +424,84 @@ async function main() {
     } catch (e) { errors.push(`audio-pump: ${e.message}`); }
   };
 
+  // bundle pump: combine BUNDLE_SIZE finished video+audio chunks into one release asset upload
+  // (binary V4B1: 4s "V4B1", u32 count, count*(u32 vLen, u32 aLen), then per chunk video+audio).
+  let bundleBusy = false;
+  const pumpBundle = async () => {
+    if (bundleBusy || stop) return;
+    bundleBusy = true;
+    try {
+      while (!stop) {
+        const avail = nextVideo - bundleStart;
+        if (avail <= 0) break;
+        let count;
+        if (avail >= BUNDLE_SIZE) count = BUNDLE_SIZE;
+        else if (ffClosed) count = avail;
+        else break;
+        let allAudio = true;
+        for (let i = bundleStart; i < bundleStart + count; i++) {
+          if (!audioEncoded.has(i)) { allAudio = false; break; }
+        }
+        if (!allAudio) break;
+
+        const members = [];
+        let offset = 8 + count * 8;
+        let ok = true;
+        for (let i = bundleStart; i < bundleStart + count; i++) {
+          const vp = path.join(P.chunks, `chunk_${pad5(i)}.m1v`);
+          const ap = path.join(P.audio, `audio_${pad5(i)}.v4a`);
+          if (!fs.existsSync(vp) || !fs.existsSync(ap)) { ok = false; break; }
+          const vb = fs.readFileSync(vp);
+          const ab = fs.readFileSync(ap);
+          if (!vb.length || !ab.length) { ok = false; break; }
+          const vOff = offset; offset += vb.length;
+          const aOff = offset; offset += ab.length;
+          members.push({ i, vb, ab, vOff, aOff });
+        }
+        if (!ok) break;
+
+        const header = Buffer.alloc(8 + count * 8);
+        header.write('V4B1', 0, 'ascii');
+        header.writeUInt32LE(count, 4);
+        let hp = 8;
+        for (const m of members) {
+          header.writeUInt32LE(m.vb.length, hp);
+          header.writeUInt32LE(m.ab.length, hp + 4);
+          hp += 8;
+        }
+        const parts = [header];
+        for (const m of members) { parts.push(m.vb); parts.push(m.ab); }
+        const bundleIdx = nextBundle;
+        const bundlePath = path.join(P.bundles, `bundle_${pad5(bundleIdx)}.bin`);
+        fs.writeFileSync(bundlePath, Buffer.concat(parts));
+
+        const t0 = Date.now();
+        await uploadAsset(relV.upload_url, bundlePath, `bundle_${pad5(bundleIdx)}.bin`);
+        fs.rmSync(bundlePath, { force: true });
+        for (const m of members) {
+          chunkMap[m.i] = [bundleIdx, m.vOff, m.vb.length, m.aOff, m.ab.length];
+          fs.rmSync(path.join(P.chunks, `chunk_${pad5(m.i)}.m1v`), { force: true });
+          fs.rmSync(path.join(P.wav, `audio_${pad5(m.i)}.wav`), { force: true });
+          fs.rmSync(path.join(P.audio, `audio_${pad5(m.i)}.v4a`), { force: true });
+        }
+        nextBundle++;
+        bundleStart += count;
+        videoUploaded = bundleStart;
+        audioContig = bundleStart;
+        console.log(`[bundle] uploaded ${bundleIdx} chunks ${bundleStart - count}..${bundleStart - 1} (${(offset / 1048576).toFixed(2)} MB in ${((Date.now() - t0) / 1000).toFixed(1)}s)`);
+        await progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig, chunkMap }, { force: true });
+      }
+    } catch (e) {
+      errors.push(`bundle-upload: ${e.message}`);
+      stop = true;
+    }
+    bundleBusy = false;
+  };
+
   const timers = [
-    setInterval(() => { pumpVideo(); }, 400),
-    setInterval(() => { pumpAudio(); }, 400),
+    setInterval(() => { pumpVideo(); }, 300),
+    setInterval(() => { pumpAudio(); }, 300),
+    setInterval(() => { pumpBundle(); }, 300),
     setInterval(() => { progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig }); }, 4000),
   ];
 
@@ -450,48 +510,54 @@ async function main() {
   for (const t of timers) clearInterval(t);
   await sleep(300);
 
-  // drain video uploads: wait for any in-flight timer pump, then keep pumping until no chunks remain
-  let lastVideo = -1, videoStall = 0;
-  while (!stop) {
+  // drain video watcher until all segment files are accounted for
+  for (;;) {
     await pumpVideo();
-    while (videoBusy && !stop) await sleep(50);
+    while (videoBusy && !stop) await sleep(30);
     const cur = path.join(P.chunks, `chunk_${pad5(nextVideo)}.m1v`);
     if (!fs.existsSync(cur) || !fs.statSync(cur).size) break;
-    if (videoUploaded === lastVideo) {
-      if (++videoStall > 600) throw new Error(`video upload stalled at ${videoUploaded}/${nextVideo}`);
-    } else { videoStall = 0; lastVideo = videoUploaded; }
-    await sleep(100);
+    await sleep(50);
   }
-  // drain audio encodes + uploads until every wav is encoded and uploaded
+
+  // drain audio encodes until every chunk is encoded to .v4a
   let stall = 0;
   while (!stop) {
     pumpAudio();
-    const allUploaded = audioContig >= nextAudio && inFlightUploads === 0 && audioDone.size === 0;
+    const allEncoded = audioEncoded.size >= nextVideo;
     const workersIdle = workers.every((wk) => wk.busy === null || wk.dead);
     const wavNext = path.join(P.wav, `audio_${pad5(nextAudio)}.wav`);
     const hasMoreWav = fs.existsSync(wavNext) && fs.statSync(wavNext).size > 0;
-    if (workersIdle && retryAudio.length === 0 && allUploaded && !hasMoreWav) {
-      if (++stall > 60) break;
+    if (workersIdle && retryAudio.length === 0 && allEncoded && !hasMoreWav) {
+      if (++stall > 40) break;
     } else stall = 0;
     await sleep(100);
   }
-  await sleep(400); // let any final upload promise settle
   audioClosed = true;
   for (const wk of workers) { try { wk.proc.stdin.write('quit\n'); } catch {} try { wk.proc.kill(); } catch {} }
 
   if (errors.length) throw new Error(errors.slice(0, 5).join(' | '));
   if (code !== 0) throw new Error(`ffmpeg exit ${code}: ${ffErr.slice(-400)}`);
-  const chunkFiles = fs.existsSync(P.chunks) ? fs.readdirSync(P.chunks).filter((f) => f.endsWith('.m1v') && fs.statSync(path.join(P.chunks, f)).size > 0).length : 0;
-  if (audioContig !== nextAudio) throw new Error(`audio incomplete: ${audioContig}/${nextAudio}`);
-  if (videoUploaded !== nextVideo || videoUploaded !== chunkFiles) throw new Error(`video incomplete: uploaded=${videoUploaded} dispatch=${nextVideo} files=${chunkFiles}`);
 
-  // manifest must reference exactly the chunks that exist: totalChunks = uploaded chunk count
+  // drain remaining bundles (including the final short bundle)
+  let bstall = 0, lastStart = -1;
+  while (!stop && bundleStart < nextVideo) {
+    await pumpBundle();
+    while (bundleBusy && !stop) await sleep(50);
+    if (bundleStart === lastStart) {
+      if (++bstall > 1200) throw new Error(`bundle upload stalled at ${bundleStart}/${nextVideo}`);
+    } else { bstall = 0; lastStart = bundleStart; }
+    await sleep(100);
+  }
+  if (errors.length) throw new Error(errors.slice(0, 5).join(' | '));
+  if (!audioEncoded.size || audioEncoded.size < nextVideo) throw new Error(`audio incomplete: encoded=${audioEncoded.size}/${nextVideo}`);
+  if (videoUploaded !== nextVideo) throw new Error(`video incomplete: bundled=${videoUploaded}/${nextVideo}`);
+
   const totalChunks = Math.max(1, videoUploaded);
   const totalFrames = Math.min(Math.max(1, Math.round(duration * fps)), totalChunks * fps * cs);
-  console.log(`[done] video=${videoUploaded} audio=${audioContig} duration=${duration} totalFrames=${totalFrames} totalChunks=${totalChunks}`);
+  console.log(`[done] bundles=${nextBundle} chunks=${videoUploaded} audio=${nextVideo} duration=${duration} totalFrames=${totalFrames} totalChunks=${totalChunks}`);
   await progress({
     state: 'ready', phase: 'ready', complete: true,
-    duration, chunksReady: videoUploaded, audioReady: audioContig, totalChunks, totalFrames,
+    duration, chunksReady: videoUploaded, audioReady: videoUploaded, totalChunks, totalFrames, chunkMap,
   }, { force: true, retries: 8 });
   fs.rmSync(OUT, { recursive: true, force: true });
 }
