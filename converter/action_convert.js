@@ -41,6 +41,7 @@ async function progress(patch, { force = false, retries = 3 } = {}) {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-internal-key': INTERNAL_KEY },
         body,
+        signal: AbortSignal.timeout(20000),
       });
       if (r.ok) return true;
     } catch (e) { /* retry */ }
@@ -85,21 +86,27 @@ async function uploadAsset(uploadUrlBase, filePath, name) {
   const url = uploadUrlBase.replace('{?name,label}', `?name=${encodeURIComponent(name)}`);
   const buf = fs.readFileSync(filePath);
   let lastErr = '';
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < 8; attempt++) {
     try {
       const r = await fetch(url, {
         method: 'PUT',
         headers: ghHeaders({ 'content-type': 'application/octet-stream', 'content-length': String(buf.length) }),
         body: buf,
+        signal: AbortSignal.timeout(120000),
       });
       if (r.ok) return await r.json();
       lastErr = `${r.status} ${(await r.text()).slice(0, 200)}`;
-      if (r.status === 429 || r.status >= 500 || r.status === 408) { await sleep(1500 * (attempt + 1)); continue; }
+      const retryAfter = Number(r.headers.get('retry-after') || 0);
+      if (r.status === 429 || r.status >= 500 || r.status === 408 || r.status === 403) {
+        // 403 here is usually an installation-token rate limit; back off and retry
+        await sleep(Math.min(30000, Math.max(1500 * (attempt + 1), retryAfter * 1000)));
+        continue;
+      }
       throw new Error(`upload ${name}: ${lastErr}`);
     } catch (e) {
       lastErr = e.message;
-      if (/upload .*:/.test(e.message)) throw e;
-      await sleep(1500 * (attempt + 1));
+      if (/^upload /.test(e.message)) throw e;
+      await sleep(Math.min(30000, 1500 * (attempt + 1)));
     }
   }
   throw new Error(`upload ${name} failed: ${lastErr}`);

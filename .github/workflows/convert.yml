@@ -45,7 +45,7 @@ jobs:
         env:
           HUB_URL: ${{ vars.HUB_URL }}
           INTERNAL_KEY: ${{ secrets.INTERNAL_KEY }}
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
           GH_REPO: ${{ github.repository }}
           MOVIE_ID: ${{ inputs.movieId }}
           FILE_ID: ${{ inputs.fileId }}
