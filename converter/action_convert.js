@@ -1,0 +1,374 @@
+// language: JavaScript, runtime: Node 24 (global fetch, child_process), file: converter/action_convert.js
+// GitHub Actions converter: resolves a movie's TBOX stream, encodes MPEG-1 1088x608 10s chunks +
+// V4A1 audio chunks, uploads them to GitHub Release assets (live-<id>-v / live-<id>-a) and reports
+// progress to the Cloudflare Worker control plane. Progress counts only advance after upload succeeds.
+
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+
+const S = require('./stream.js');
+const R = require('./resolver.js');
+
+const HUB = (process.env.HUB_URL || '').replace(/\/+$/, '');
+const INTERNAL_KEY = process.env.INTERNAL_KEY || '';
+const MOVIE_ID = Number(process.env.MOVIE_ID || 0);
+const FILE_ID = process.env.FILE_ID ? Number(process.env.FILE_ID) : 0;
+const GH_TOKEN = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '';
+const GH_REPO = process.env.GH_REPO || process.env.GITHUB_REPOSITORY || '';
+const FFMPEG = process.env.FFMPEG || 'ffmpeg';
+const FFPROBE = process.env.FFPROBE || 'ffprobe';
+const PYTHON = process.env.PYTHON || 'python3';
+const W = 1088, H = 608, FPS = 24, CS = 10, GOP = 60, VBIT = '1800k', MAXRATE = '2600k';
+const AUDIO_CONC = Number(process.env.AUDIO_CONCURRENCY || 4);
+const OUT = path.resolve(process.env.OUT_DIR || 'out');
+const P = { chunks: path.join(OUT, 'chunks'), wav: path.join(OUT, 'wav'), audio: path.join(OUT, 'audio'), head: path.join(OUT, 'head.mkv') };
+const pad5 = (n) => String(n).padStart(5, '0');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── Worker progress channel ──────────────────────────────────────────────────
+let lastProgressAt = 0;
+async function progress(patch, { force = false, retries = 3 } = {}) {
+  const now = Date.now();
+  if (!force && now - lastProgressAt < 1500) return;
+  lastProgressAt = now;
+  const body = JSON.stringify({ movieId: MOVIE_ID, ...patch });
+  for (let i = 0; i < retries; i++) {
+    try {
+      const r = await fetch(`${HUB}/internal/progress`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-internal-key': INTERNAL_KEY },
+        body,
+      });
+      if (r.ok) return true;
+    } catch (e) { /* retry */ }
+    await sleep(1000 * (i + 1));
+  }
+  console.error('[progress] failed', patch.phase || patch.state || '');
+  return false;
+}
+
+// ── GitHub API helpers ───────────────────────────────────────────────────────
+function ghHeaders(extra = {}) {
+  return {
+    authorization: `Bearer ${GH_TOKEN}`,
+    accept: 'application/vnd.github+json',
+    'user-agent': 'roblox-live-catalog-converter',
+    'x-github-api-version': '2022-11-28',
+    ...extra,
+  };
+}
+
+async function ensureRelease(tag, name) {
+  const existing = await fetch(`https://api.github.com/repos/${GH_REPO}/releases/tags/${encodeURIComponent(tag)}`, { headers: ghHeaders() });
+  if (existing.ok) {
+    const j = await existing.json();
+    const del = await fetch(`https://api.github.com/repos/${GH_REPO}/releases/${j.id}`, { method: 'DELETE', headers: ghHeaders() });
+    if (!del.ok && del.status !== 404) throw new Error(`delete old release ${tag}: ${del.status}`);
+  } else if (existing.status !== 404) {
+    throw new Error(`lookup release ${tag}: ${existing.status} ${await existing.text()}`);
+  }
+  // delete stale tag ref if present (JIT: GitHub removes release-created tags with the release, but be safe)
+  try { await fetch(`https://api.github.com/repos/${GH_REPO}/git/refs/tags/${encodeURIComponent(tag)}`, { method: 'DELETE', headers: ghHeaders() }); } catch {}
+  const r = await fetch(`https://api.github.com/repos/${GH_REPO}/releases`, {
+    method: 'POST',
+    headers: ghHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify({ tag_name: tag, name, draft: false, prerelease: true, make_latest: 'false' }),
+  });
+  if (!r.ok) throw new Error(`create release ${tag}: ${r.status} ${(await r.text()).slice(0, 300)}`);
+  return await r.json();
+}
+
+async function uploadAsset(uploadUrlBase, filePath, name) {
+  const url = uploadUrlBase.replace('{?name,label}', `?name=${encodeURIComponent(name)}`);
+  const buf = fs.readFileSync(filePath);
+  let lastErr = '';
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      const r = await fetch(url, {
+        method: 'PUT',
+        headers: ghHeaders({ 'content-type': 'application/octet-stream', 'content-length': String(buf.length) }),
+        body: buf,
+      });
+      if (r.ok) return await r.json();
+      lastErr = `${r.status} ${(await r.text()).slice(0, 200)}`;
+      if (r.status === 429 || r.status >= 500 || r.status === 408) { await sleep(1500 * (attempt + 1)); continue; }
+      throw new Error(`upload ${name}: ${lastErr}`);
+    } catch (e) {
+      lastErr = e.message;
+      if (/upload .*:/.test(e.message)) throw e;
+      await sleep(1500 * (attempt + 1));
+    }
+  }
+  throw new Error(`upload ${name} failed: ${lastErr}`);
+}
+
+function run(cmd, args, { timeoutMs = 60000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { windowsHide: true });
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} reject(new Error(`${path.basename(cmd)} timeout`)); }, timeoutMs);
+    p.stdout.on('data', (d) => { out += d; });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', (e) => { clearTimeout(timer); reject(e); });
+    p.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ out, err }); else reject(new Error(`${path.basename(cmd)} exit ${code}: ${err.slice(-500)}`));
+    });
+  });
+}
+
+async function probeHead(headMkvPath) {
+  const { out } = await run(FFPROBE, ['-v', 'error', '-show_entries',
+    'stream=index,codec_type,codec_name,width,height:stream_tags=language,title:format=format_name,duration', '-of', 'json', headMkvPath], { timeoutMs: 30000 });
+  const j = JSON.parse(out);
+  const streams = j.streams || [];
+  const video = streams.find((s) => s.codec_type === 'video');
+  const audios = streams.filter((s) => s.codec_type === 'audio');
+  let audioOrd = 0;
+  if (audios.length) {
+    const engIdx = audios.findIndex((s) => ((s.tags || {}).language || '').toLowerCase() === 'eng' || /english/i.test((s.tags || {}).title || ''));
+    audioOrd = engIdx >= 0 ? engIdx : 0;
+  }
+  return { video, audioOrdinal: audioOrd, duration: Number((j.format || {}).duration || 0) };
+}
+
+async function fetchJob() {
+  const url = `${HUB}/internal/job/${MOVIE_ID}?fileId=${FILE_ID}&key=${encodeURIComponent(INTERNAL_KEY)}`;
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`job fetch ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return await r.json();
+}
+
+async function main() {
+  if (!HUB || !INTERNAL_KEY || !MOVIE_ID || !GH_TOKEN || !GH_REPO) throw new Error('missing env (HUB_URL/INTERNAL_KEY/MOVIE_ID/GH_TOKEN/GH_REPO)');
+  for (const d of [P.chunks, P.wav, P.audio]) fs.mkdirSync(d, { recursive: true });
+
+  const job = await fetchJob();
+  console.log(`[job] movie=${job.movieId} "${job.title}" file=${job.fileId} (${job.header || ''})`);
+  await progress({ state: 'converting', phase: 'resolving' }, { force: true });
+
+  const hc = await R.resolveHubCloud(job.hubcloud_url);
+  if (!hc.servers.tboxPage) throw new Error('no TBOX server on resolver page');
+  await progress({ state: 'converting', phase: 'preparing' }, { force: true });
+  const desc = await S.openTbox(hc.servers.tboxPage, { timeoutMs: 180000 });
+  if (!desc.ready) throw new Error(`tbox not ready (state=${desc.state})`);
+  await progress({ state: 'converting', phase: 'probing' }, { force: true });
+
+  const headBuf = await S.inflateHead(desc, 8 * 1024 * 1024);
+  fs.writeFileSync(P.head, headBuf);
+  let probe;
+  try { probe = await probeHead(P.head); } catch (e) { console.error('[probe] failed:', e.message); probe = { audioOrdinal: 0, duration: 0 }; }
+  fs.rmSync(P.head, { force: true });
+  const duration = probe.duration || 0;
+  console.log(`[probe] duration=${duration}s audioOrdinal=${probe.audioOrdinal}`);
+  await progress({ state: 'converting', phase: 'converting', duration }, { force: true });
+
+  const relV = await ensureRelease(`live-${MOVIE_ID}-v`, `live-${MOVIE_ID} video chunks`);
+  const relA = await ensureRelease(`live-${MOVIE_ID}-a`, `live-${MOVIE_ID} audio chunks`);
+
+  const fps = FPS, cs = CS, gop = GOP;
+  const bufsize = `${parseInt(MAXRATE, 10) * 2}${MAXRATE.replace(/[0-9]/g, '')}`;
+  const args = [
+    '-hide_banner', '-y', '-analyzeduration', '300M', '-probesize', '300M', '-err_detect', 'ignore_err',
+    '-fflags', '+genpts+discardcorrupt', '-i', 'pipe:0',
+    '-map', '0:v:0', '-vf', `scale=${W}:${H}:flags=lanczos,format=yuv420p,fps=${fps}`,
+    '-an', '-c:v', 'mpeg1video', '-b:v', VBIT, '-maxrate', MAXRATE, '-bufsize', bufsize,
+    '-bf', '0', '-g', String(gop), '-sc_threshold', '1000000000',
+    '-f', 'segment', '-segment_time', String(cs), '-segment_time_delta', '0.05', '-reset_timestamps', '1',
+    path.join(P.chunks, 'chunk_%05d.m1v'),
+    '-map', `0:a:${probe.audioOrdinal ?? 0}`, '-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s16le',
+    '-f', 'segment', '-segment_time', String(cs), '-reset_timestamps', '1',
+    path.join(P.wav, 'audio_%05d.wav'),
+  ];
+  const ff = spawn(FFMPEG, args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
+  let ffErr = '';
+  ff.stderr.on('data', (d) => { ffErr += d; if (ffErr.length > 8000) ffErr = ffErr.slice(-4000); });
+  ff.stdin.on('error', () => {});
+  const ffDone = new Promise((resolve) => {
+    ff.on('close', (code) => resolve(code));
+    ff.on('error', (e) => { ffErr += e.message; resolve(-1); });
+  });
+  const src = S.mkvStream(desc, {});
+  src.on('error', (e) => { console.error('[src] error', e.message); try { ff.stdin.destroy(); } catch {} });
+  src.pipe(ff.stdin);
+
+  let nextVideo = 0, videoUploaded = 0;
+  let nextAudio = 0, audioContig = 0;
+  const audioDone = new Set();
+  let ffClosed = false;
+  let stop = false;
+  let inFlightUploads = 0;
+  const errors = [];
+
+  const trackAudio = (idx) => {
+    audioDone.add(idx);
+    while (audioDone.has(audioContig)) { audioDone.delete(audioContig); audioContig++; }
+  };
+
+  // video pump: finalize chunk file -> upload -> advance contiguous counter
+  let videoBusy = false;
+  const pumpVideo = async () => {
+    if (videoBusy || stop) return;
+    videoBusy = true;
+    try {
+      while (!stop) {
+        const cur = path.join(P.chunks, `chunk_${pad5(nextVideo)}.m1v`);
+        const nxt = path.join(P.chunks, `chunk_${pad5(nextVideo + 1)}.m1v`);
+        if (!fs.existsSync(cur) || !fs.statSync(cur).size) break;
+        if (!fs.existsSync(nxt) && !ffClosed) break;
+        const size = fs.statSync(cur).size;
+        await uploadAsset(relV.upload_url, cur, `chunk_${pad5(nextVideo)}.m1v`);
+        nextVideo++;
+        videoUploaded = nextVideo;
+        console.log(`[video] uploaded chunk ${nextVideo - 1} (${size} bytes)`);
+        await progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig });
+      }
+    } catch (e) {
+      errors.push(`video: ${e.message}`);
+      stop = true;
+    }
+    videoBusy = false;
+  };
+
+  // audio workers: persistent python processes, upload each .v4a when encoded
+  const workers = [];
+  let audioClosed = false;
+  const retryAudio = [];
+  const attachWorker = (wk) => {
+    const proc = spawn(PYTHON, ['-u', path.join(__dirname, 'v4a_encode.py'), '--worker'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    wk.proc = proc;
+    wk.buf = '';
+    wk.busy = null;
+    wk.dead = false;
+    proc.stdout.setEncoding('utf8');
+    proc.stdout.on('data', (d) => {
+      wk.buf += d;
+      let nl;
+      while ((nl = wk.buf.indexOf('\n')) !== -1) {
+        const line = wk.buf.slice(0, nl).trim();
+        wk.buf = wk.buf.slice(nl + 1);
+        if (!line) continue;
+        let res = {};
+        try { res = JSON.parse(line); } catch {}
+        const idx = wk.busy;
+        wk.busy = null;
+        if (idx === null || idx === undefined) continue;
+        if (res.ok) {
+          inFlightUploads++;
+          (async () => {
+            try {
+              const out = path.join(P.audio, `audio_${pad5(idx)}.v4a`);
+              await uploadAsset(relA.upload_url, out, `audio_${pad5(idx)}.v4a`);
+              trackAudio(idx);
+              fs.rmSync(out, { force: true });
+              await progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig });
+            } catch (e) {
+              errors.push(`audio-upload ${idx}: ${e.message}`);
+              retryAudio.push(idx);
+            } finally {
+              inFlightUploads--;
+            }
+          })();
+        } else {
+          console.error(`[audio] encode ${idx} failed: ${res.error}`);
+          retryAudio.push(idx);
+        }
+      }
+    });
+    proc.stderr.on('data', (d) => { console.error('[python]', String(d).slice(-300)); });
+    proc.stdin.on('error', () => {});
+    proc.on('exit', () => {
+      wk.dead = true;
+      if (wk.busy !== null) { retryAudio.push(wk.busy); wk.busy = null; }
+      if (!stop && !audioClosed) { try { attachWorker(wk); } catch (e) { errors.push(`audio-worker: ${e.message}`); } }
+    });
+    return wk;
+  };
+  for (let i = 0; i < AUDIO_CONC; i++) workers.push(attachWorker({ busy: null }));
+
+  const pumpAudio = () => {
+    if (stop) return;
+    try {
+      while (retryAudio.length) {
+        const idle = workers.find((wk) => wk.busy === null && !wk.dead);
+        if (!idle) break;
+        const idx = retryAudio.shift();
+        const w = path.join(P.wav, `audio_${pad5(idx)}.wav`);
+        const o = path.join(P.audio, `audio_${pad5(idx)}.v4a`);
+        if (!fs.existsSync(w)) continue;
+        idle.busy = idx;
+        fs.rmSync(o, { force: true });
+        idle.proc.stdin.write(`${w}\t${o}\n`);
+      }
+      for (;;) {
+        const w = path.join(P.wav, `audio_${pad5(nextAudio)}.wav`);
+        if (!fs.existsSync(w)) break;
+        const nxt = path.join(P.wav, `audio_${pad5(nextAudio + 1)}.wav`);
+        if (!fs.existsSync(nxt) && !ffClosed) break;
+        if (!fs.statSync(w).size) break;
+        const idle = workers.find((wk) => wk.busy === null && !wk.dead && !wk.uploading);
+        if (!idle) break;
+        const idx = nextAudio++;
+        const o = path.join(P.audio, `audio_${pad5(idx)}.v4a`);
+        fs.rmSync(o, { force: true });
+        idle.busy = idx;
+        idle.proc.stdin.write(`${w}\t${o}\n`);
+      }
+    } catch (e) { errors.push(`audio-pump: ${e.message}`); }
+  };
+
+  const timers = [
+    setInterval(() => { pumpVideo(); }, 400),
+    setInterval(() => { pumpAudio(); }, 400),
+    setInterval(() => { progress({ state: 'converting', phase: 'converting', chunksReady: videoUploaded, audioReady: audioContig }); }, 4000),
+  ];
+
+  const code = await ffDone;
+  ffClosed = true;
+  for (const t of timers) clearInterval(t);
+  await sleep(300);
+
+  // drain video uploads
+  for (let i = 0; i < 1800 && !stop; i++) {
+    await pumpVideo();
+    if (!videoBusy) {
+      const cur = path.join(P.chunks, `chunk_${pad5(nextVideo)}.m1v`);
+      if (!fs.existsSync(cur) || !fs.statSync(cur).size) break;
+    }
+    await sleep(100);
+  }
+  // drain audio encodes + uploads
+  let stall = 0;
+  for (let i = 0; i < 7200 && !stop; i++) {
+    pumpAudio();
+    const allUploaded = audioContig >= nextAudio && inFlightUploads === 0 && audioDone.size === 0;
+    if (workers.every((wk) => wk.busy === null || wk.dead) && retryAudio.length === 0 && allUploaded) {
+      const w = path.join(P.wav, `audio_${pad5(nextAudio)}.wav`);
+      if (!fs.existsSync(w)) { if (++stall > 40) break; } else stall = 0;
+    } else stall = 0;
+    await sleep(100);
+  }
+  audioClosed = true;
+  for (const wk of workers) { try { wk.proc.stdin.write('quit\n'); } catch {} try { wk.proc.kill(); } catch {} }
+
+  if (errors.length) throw new Error(errors.slice(0, 5).join(' | '));
+  if (code !== 0) throw new Error(`ffmpeg exit ${code}: ${ffErr.slice(-400)}`);
+  if (audioContig !== nextAudio) throw new Error(`audio incomplete: ${audioContig}/${nextAudio}`);
+  if (videoUploaded !== nextVideo) throw new Error(`video incomplete: ${videoUploaded}/${nextVideo}`);
+
+  console.log(`[done] video=${videoUploaded} audio=${audioContig} duration=${duration}`);
+  await progress({
+    state: 'ready', phase: 'ready', complete: true,
+    duration, chunksReady: videoUploaded, audioReady: audioContig, totalChunks: videoUploaded,
+  }, { force: true, retries: 8 });
+  fs.rmSync(OUT, { recursive: true, force: true });
+}
+
+main().catch(async (e) => {
+  console.error('[fatal]', e && e.stack || e);
+  try { await progress({ state: 'error', phase: 'error', error: String(e && e.message || e).slice(0, 500) }, { force: true, retries: 5 }); } catch {}
+  process.exitCode = 1;
+});
