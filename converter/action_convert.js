@@ -135,6 +135,59 @@ async function probeHead(headMkvPath) {
   return { video, audioOrdinal: audioOrd, duration: Number((j.format || {}).duration || 0) };
 }
 
+const normText = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+function pickBestCandidate(list, title, year) {
+  const nt = normText(title);
+  let best = null, bestScore = -1;
+  for (const c of list) {
+    const slugTitle = c.slug.replace(/-(movie|series)-\d+$/, '').replace(/-/g, ' ');
+    const s = normText(slugTitle);
+    const ct = normText(c.title);
+    let score = 0;
+    if (s === nt || ct === nt) score += 100;
+    else if (s.includes(nt) || nt.includes(s) || ct.includes(nt) || nt.includes(ct)) score += 50;
+    else {
+      const words = nt.split(' ').filter((w) => w.length > 2);
+      const hit = words.filter((w) => s.includes(w) || ct.includes(w)).length;
+      score += words.length ? (hit / words.length) * 40 : 0;
+    }
+    if (year && (String(c.title).includes(String(year)) || c.slug.includes(String(year)))) score += 20;
+    if (score > bestScore) { bestScore = score; best = c; }
+  }
+  return bestScore >= 30 ? best : null;
+}
+
+// Cinemeta-sourced movies arrive without a 4khdhub page; resolve the page + file list here
+// (GitHub runner egress reaches 4khdhub, the Worker does not) and persist through the Worker.
+async function resolveOn4k(job) {
+  await progress({ state: 'converting', phase: 'resolving-movie' }, { force: true });
+  let chosen = null;
+  const queries = [...new Set([job.year ? `${job.title} ${job.year}` : job.title, job.title])];
+  for (const q of queries) {
+    let cands = [];
+    try { cands = await R.search4k(q); } catch (e) { console.error('[4k search]', q, e.message); continue; }
+    if (!cands.length) continue;
+    chosen = pickBestCandidate(cands, job.title, job.year);
+    if (chosen) break;
+  }
+  let pageUrl = chosen ? chosen.url : (job.page_url || null);
+  if (!pageUrl && job.slug && /-(movie|series)-\d+$/.test(job.slug)) pageUrl = `${R.ORIGIN_4K}/${job.slug}/`;
+  if (!pageUrl) throw new Error(`could not find 4khdhub page for "${job.title}"`);
+  console.log(`[resolve] page ${pageUrl}`);
+  const r = await R.files4k(pageUrl);
+  if (!r.files.length) throw new Error(`no files on ${r.pageUrl}`);
+  const resp = await fetch(`${HUB}/internal/resolve`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-internal-key': INTERNAL_KEY },
+    body: JSON.stringify({ movieId: MOVIE_ID, pageUrl: r.pageUrl, poster: r.meta.poster || null, title: job.title, year: job.year || null, files: r.files }),
+  });
+  if (!resp.ok) throw new Error(`resolve persist ${resp.status}: ${(await resp.text()).slice(0, 200)}`);
+  const rr = await resp.json();
+  if (!rr.hubcloud_url) throw new Error('resolver returned no hubcloud url');
+  return rr;
+}
+
 async function fetchJob() {
   const url = `${HUB}/internal/job/${MOVIE_ID}?fileId=${FILE_ID}&key=${encodeURIComponent(INTERNAL_KEY)}`;
   const r = await fetch(url);
@@ -146,9 +199,14 @@ async function main() {
   if (!HUB || !INTERNAL_KEY || !MOVIE_ID || !GH_TOKEN || !GH_REPO) throw new Error('missing env (HUB_URL/INTERNAL_KEY/MOVIE_ID/GH_TOKEN/GH_REPO)');
   for (const d of [P.chunks, P.wav, P.audio]) fs.mkdirSync(d, { recursive: true });
 
-  const job = await fetchJob();
+  let job = await fetchJob();
   console.log(`[job] movie=${job.movieId} "${job.title}" file=${job.fileId} (${job.header || ''})`);
   await progress({ state: 'converting', phase: 'resolving' }, { force: true });
+  if (!job.hubcloud_url) {
+    const resolved = await resolveOn4k(job);
+    job = { ...job, ...resolved, title: resolved.title || job.title };
+    console.log(`[resolved] file=${job.fileId} (${job.header || ''}) -> ${job.hubcloud_url.slice(0, 90)}`);
+  }
 
   const hc = await R.resolveHubCloud(job.hubcloud_url);
   if (!hc.servers.tboxPage) throw new Error('no TBOX server on resolver page');
