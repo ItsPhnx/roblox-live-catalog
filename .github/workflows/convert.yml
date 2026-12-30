@@ -37,6 +37,10 @@ jobs:
       - name: Install python audio deps
         run: python -m pip install --quiet numpy scipy soundfile zstandard
 
+      - name: Probe upstream reachability
+        run: |
+          curl -s -o /dev/null -w "4khdhub search: %{http_code}\n" --max-time 20 -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36" "https://4khdhub.lol/?s=inception" || true
+
       - name: Convert movie
         env:
           HUB_URL: ${{ vars.HUB_URL }}
