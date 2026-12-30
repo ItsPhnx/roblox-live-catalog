@@ -1,0 +1,16 @@
+name = "roblox-live-catalog"
+main = "worker.js"
+compatibility_date = "2026-12-30"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "roblox-live-catalog"
+database_id = "42591614-4047-452a-bf0e-90ec2e8dad3b"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+GITHUB_REPO = "ItsPhnx/roblox-live-catalog"
+GITHUB_REF = "main"
+IDLE_TTL_SEC = "300"

@@ -13,3 +13,10 @@ Converter worker for the Roblox live movie catalog.
 Required repository configuration:
 - variable `HUB_URL` — Worker base URL
 - secret `INTERNAL_KEY` — shared key for `/internal/*` routes
+
+## cloudflare/
+
+Copy of the Cloudflare Worker control plane (`worker.js`, D1 `schema.sql`, `wrangler.toml`,
+REST deploy/seed scripts). Routes: `/health`, `/search` (D1 + Cinemeta fallback),
+`/movie/:id/watch|status`, `/live/:id/manifest.json`, `/live/:id/chunk_N.m1v`,
+`/live/:id/audio_N.v4a` (proxies GitHub Release asset bytes), internal `/internal/{progress,job,resolve,sweep,probe}`.
